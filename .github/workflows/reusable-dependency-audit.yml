@@ -58,6 +58,10 @@ jobs:
       - name: Detect package manifests
         id: scan
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          BASE_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           has_match() {
@@ -89,7 +93,7 @@ jobs:
             echo "has_any=false" >> "$GITHUB_OUTPUT"
           fi
 
-          if [ "${{ github.event_name }}" = "pull_request" ] && [ "${{ github.event.pull_request.head.repo.full_name }}" != "${{ github.repository }}" ]; then
+          if [ "$EVENT_NAME" = "pull_request" ] && [ "$HEAD_REPO" != "$BASE_REPO" ]; then
             echo "is_fork_pr=true" >> "$GITHUB_OUTPUT"
           else
             echo "is_fork_pr=false" >> "$GITHUB_OUTPUT"
@@ -113,6 +117,10 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Prepare reports directory
+        shell: bash
+        run: mkdir -p reports
 
       - name: Run Trivy dependency scan (JSON)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
@@ -353,31 +361,34 @@ jobs:
     steps:
       - name: Write audit job summary
         shell: bash
+        env:
+          RES_TRIVY: ${{ needs.trivy-deps.result }}
+          TR_CRIT: ${{ needs.trivy-deps.outputs.critical_count || 'n/a' }}
+          TR_HIGH: ${{ needs.trivy-deps.outputs.high_count || 'n/a' }}
+          RES_NPM: ${{ needs.npm-audit.result }}
+          RES_PY: ${{ needs.python-audit.result }}
+          RES_GO: ${{ needs.go-audit.result }}
+          RES_RUST: ${{ needs.rust-audit.result }}
+          RES_PHP: ${{ needs.php-audit.result }}
+          RES_DOTNET: ${{ needs.dotnet-audit.result }}
         run: |
           {
             echo "## Dependency Vulnerability Audit Summary"
             echo ""
             echo "| Scanner | Status | Notes |"
             echo "| :--- | :--- | :--- |"
-            echo "| Trivy Dependencies | \`${{ needs.trivy-deps.result }}\` | Critical: \`${{ needs.trivy-deps.outputs.critical_count || 'n/a' }}\`, High: \`${{ needs.trivy-deps.outputs.high_count || 'n/a' }}\` |"
-            echo "| npm audit | \`${{ needs.npm-audit.result }}\` | Node.js / JS / TS |"
-            echo "| pip-audit | \`${{ needs.python-audit.result }}\` | Python |"
-            echo "| govulncheck | \`${{ needs.go-audit.result }}\` | Go |"
-            echo "| cargo-audit | \`${{ needs.rust-audit.result }}\` | Rust |"
-            echo "| composer audit | \`${{ needs.php-audit.result }}\` | PHP |"
-            echo "| dotnet vulnerable | \`${{ needs.dotnet-audit.result }}\` | C# / .NET |"
+            echo "| Trivy Dependencies | \`${RES_TRIVY}\` | Critical: \`${TR_CRIT}\`, High: \`${TR_HIGH}\` |"
+            echo "| npm audit | \`${RES_NPM}\` | Node.js / JS / TS |"
+            echo "| pip-audit | \`${RES_PY}\` | Python |"
+            echo "| govulncheck | \`${RES_GO}\` | Go |"
+            echo "| cargo-audit | \`${RES_RUST}\` | Rust |"
+            echo "| composer audit | \`${RES_PHP}\` | PHP |"
+            echo "| dotnet vulnerable | \`${RES_DOTNET}\` | C# / .NET |"
             echo ""
             echo "_Note: \`skipped\` indicates no matching package manifest was detected._"
           } >> "$GITHUB_STEP_SUMMARY"
 
-          for RES in \
-            "${{ needs.trivy-deps.result }}" \
-            "${{ needs.npm-audit.result }}" \
-            "${{ needs.python-audit.result }}" \
-            "${{ needs.go-audit.result }}" \
-            "${{ needs.rust-audit.result }}" \
-            "${{ needs.php-audit.result }}" \
-            "${{ needs.dotnet-audit.result }}"; do
+          for RES in "$RES_TRIVY" "$RES_NPM" "$RES_PY" "$RES_GO" "$RES_RUST" "$RES_PHP" "$RES_DOTNET"; do
             if [ "$RES" = "failure" ]; then
               echo "::error::One or more dependency audit jobs failed."
               exit 1

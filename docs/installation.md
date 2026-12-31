@@ -16,7 +16,7 @@ This guide explains how to host this reusable DevSecOps pipeline in a central Gi
 
 1. Copy [`examples/caller-workflow.yml`](../examples/caller-workflow.yml) to `.github/workflows/devsecops.yml` in the target repository.
 2. Replace `<OWNER>/<REPO>@<COMMIT_SHA>` with your central repository and pinned commit SHA.
-3. Optionally copy `.semgrepignore`, `.trivyignore`, and `.github/dependabot.yml` into the target repository if you want repo-specific exclusions or weekly dependency updates.
+3. Optionally copy `.semgrepignore`, `.trivyignore`, and [`examples/dependabot.yml`](../examples/dependabot.yml) (keeping only the ecosystems that exist in that repo) into the target repository.
 4. Commit and push to trigger the first run.
 
 ## 3. Configure Branch Protection (PR Blocking)

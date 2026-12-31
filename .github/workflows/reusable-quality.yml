@@ -241,12 +241,15 @@ jobs:
 
       - name: Run Maven/Gradle checks
         shell: bash
+        env:
+          RUN_BUILD: ${{ inputs.run_build }}
+          RUN_TESTS: ${{ inputs.run_tests }}
         run: |
           set -euo pipefail
           if [ -f pom.xml ]; then
             MVN="mvn"
             [ -f mvnw ] && chmod +x mvnw && MVN="./mvnw"
-            if [ "${{ inputs.run_build }}" = "true" ]; then
+            if [ "$RUN_BUILD" = "true" ]; then
               $MVN -B compile
             fi
             if grep -q "maven-checkstyle-plugin" pom.xml; then
@@ -259,15 +262,15 @@ jobs:
             else
               echo "SpotBugs plugin not configured in pom.xml; skipping."
             fi
-            if [ "${{ inputs.run_tests }}" = "true" ]; then
+            if [ "$RUN_TESTS" = "true" ]; then
               $MVN -B test
             fi
           elif [ -f build.gradle ] || [ -f build.gradle.kts ]; then
             GRADLE="gradle"
             [ -f gradlew ] && chmod +x gradlew && GRADLE="./gradlew"
             TASKS=()
-            [ "${{ inputs.run_build }}" = "true" ] && TASKS+=("assemble")
-            [ "${{ inputs.run_tests }}" = "true" ] && TASKS+=("check")
+            [ "$RUN_BUILD" = "true" ] && TASKS+=("assemble")
+            [ "$RUN_TESTS" = "true" ] && TASKS+=("check")
             if [ "${#TASKS[@]}" -gt 0 ]; then
               $GRADLE "${TASKS[@]}" --no-daemon
             fi
@@ -470,33 +473,34 @@ jobs:
     steps:
       - name: Write code quality summary
         shell: bash
+        env:
+          RES_JS: ${{ needs.quality-js-ts.result }}
+          RES_PY: ${{ needs.quality-python.result }}
+          RES_JAVA: ${{ needs.quality-java-kotlin.result }}
+          RES_GO: ${{ needs.quality-go.result }}
+          RES_RUST: ${{ needs.quality-rust.result }}
+          RES_PHP: ${{ needs.quality-php.result }}
+          RES_DOTNET: ${{ needs.quality-dotnet.result }}
+          RES_CPP: ${{ needs.quality-cpp.result }}
         run: |
           {
             echo "## Automated Code Quality Summary"
             echo ""
             echo "| Ecosystem | Status | Tools |"
             echo "| :--- | :--- | :--- |"
-            echo "| JS / TS / React / Node | \`${{ needs.quality-js-ts.result }}\` | ESLint, build, test (if configured) |"
-            echo "| Python | \`${{ needs.quality-python.result }}\` | Ruff, pytest (if configured) |"
-            echo "| Java / Kotlin | \`${{ needs.quality-java-kotlin.result }}\` | Maven/Gradle, Checkstyle, SpotBugs, test |"
-            echo "| Go | \`${{ needs.quality-go.result }}\` | go vet, go build, go test |"
-            echo "| Rust | \`${{ needs.quality-rust.result }}\` | clippy, cargo build, cargo test |"
-            echo "| PHP | \`${{ needs.quality-php.result }}\` | php -l, phpcs, phpunit (if configured) |"
-            echo "| C# / .NET | \`${{ needs.quality-dotnet.result }}\` | dotnet format, build, test |"
-            echo "| C / C++ | \`${{ needs.quality-cpp.result }}\` | cppcheck |"
+            echo "| JS / TS / React / Node | \`${RES_JS}\` | ESLint, build, test (if configured) |"
+            echo "| Python | \`${RES_PY}\` | Ruff, pytest (if configured) |"
+            echo "| Java / Kotlin | \`${RES_JAVA}\` | Maven/Gradle, Checkstyle, SpotBugs, test |"
+            echo "| Go | \`${RES_GO}\` | go vet, go build, go test |"
+            echo "| Rust | \`${RES_RUST}\` | clippy, cargo build, cargo test |"
+            echo "| PHP | \`${RES_PHP}\` | php -l, phpcs, phpunit (if configured) |"
+            echo "| C# / .NET | \`${RES_DOTNET}\` | dotnet format, build, test |"
+            echo "| C / C++ | \`${RES_CPP}\` | cppcheck |"
             echo ""
             echo "_Note: \`skipped\` indicates the language manifest/files were not detected._"
           } >> "$GITHUB_STEP_SUMMARY"
 
-          for RES in \
-            "${{ needs.quality-js-ts.result }}" \
-            "${{ needs.quality-python.result }}" \
-            "${{ needs.quality-java-kotlin.result }}" \
-            "${{ needs.quality-go.result }}" \
-            "${{ needs.quality-rust.result }}" \
-            "${{ needs.quality-php.result }}" \
-            "${{ needs.quality-dotnet.result }}" \
-            "${{ needs.quality-cpp.result }}"; do
+          for RES in "$RES_JS" "$RES_PY" "$RES_JAVA" "$RES_GO" "$RES_RUST" "$RES_PHP" "$RES_DOTNET" "$RES_CPP"; do
             if [ "$RES" = "failure" ]; then
               echo "::error::One or more code quality jobs failed."
               exit 1

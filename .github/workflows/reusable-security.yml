@@ -88,6 +88,10 @@ jobs:
       - name: Detect relevant files and PR trust level
         id: scan
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          BASE_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           has_match() {
@@ -108,7 +112,7 @@ jobs:
           echo "has_yaml=$(has_match -type f \( -name '*.yml' -o -name '*.yaml' \))" >> "$GITHUB_OUTPUT"
           echo "has_json=$(has_match -type f -name '*.json')" >> "$GITHUB_OUTPUT"
 
-          if [ "${{ github.event_name }}" = "pull_request" ] && [ "${{ github.event.pull_request.head.repo.full_name }}" != "${{ github.repository }}" ]; then
+          if [ "$EVENT_NAME" = "pull_request" ] && [ "$HEAD_REPO" != "$BASE_REPO" ]; then
             echo "is_fork_pr=true" >> "$GITHUB_OUTPUT"
           else
             echo "is_fork_pr=false" >> "$GITHUB_OUTPUT"
@@ -219,10 +223,14 @@ jobs:
       - name: Enforce secret scan policy
         if: inputs.fail_on_secrets
         shell: bash
+        env:
+          GITLEAKS_STATUS: ${{ steps.gitleaks.outputs.status }}
+          SECRET_COUNT: ${{ steps.gitleaks.outputs.secret_count }}
+          ENV_FILES_COUNT: ${{ steps.envcheck.outputs.env_files_count }}
         run: |
           set -euo pipefail
-          if [ "${{ steps.gitleaks.outputs.status }}" != "passed" ] || [ "${{ steps.envcheck.outputs.env_files_count }}" -gt 0 ]; then
-            echo "::error::Secret scan policy failed (secrets=${{ steps.gitleaks.outputs.secret_count }}, tracked_env_files=${{ steps.envcheck.outputs.env_files_count }})."
+          if [ "$GITLEAKS_STATUS" != "passed" ] || [ "$ENV_FILES_COUNT" -gt 0 ]; then
+            echo "::error::Secret scan policy failed (secrets=${SECRET_COUNT}, tracked_env_files=${ENV_FILES_COUNT})."
             exit 1
           fi
 
@@ -322,10 +330,12 @@ jobs:
       - name: Enforce Semgrep policy
         if: inputs.fail_on_semgrep_error
         shell: bash
+        env:
+          SEMGREP_ERRORS: ${{ steps.semgrep.outputs.errors }}
         run: |
           set -euo pipefail
-          if [ "${{ steps.semgrep.outputs.errors }}" -gt 0 ]; then
-            echo "::error::Semgrep found ${{ steps.semgrep.outputs.errors }} ERROR-severity security issue(s)."
+          if [ "$SEMGREP_ERRORS" -gt 0 ]; then
+            echo "::error::Semgrep found ${SEMGREP_ERRORS} ERROR-severity security issue(s)."
             exit 1
           fi
 
@@ -348,6 +358,10 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Prepare reports directory
+        shell: bash
+        run: mkdir -p reports
 
       - name: Run Trivy filesystem scan (JSON)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
@@ -462,6 +476,8 @@ jobs:
         id: actionlint
         if: needs.detect.outputs.has_workflows == 'true'
         shell: bash
+        env:
+          FAIL_ON_ACTIONLINT: ${{ inputs.fail_on_actionlint }}
         run: |
           set -euo pipefail
           ARCHIVE="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
@@ -477,7 +493,7 @@ jobs:
             echo "status=passed" >> "$GITHUB_OUTPUT"
           else
             echo "status=failed" >> "$GITHUB_OUTPUT"
-            if [ "${{ inputs.fail_on_actionlint }}" = "true" ]; then
+            if [ "$FAIL_ON_ACTIONLINT" = "true" ]; then
               exit 1
             fi
           fi
@@ -486,6 +502,8 @@ jobs:
         id: shellcheck
         if: needs.detect.outputs.has_shell == 'true'
         shell: bash
+        env:
+          FAIL_ON_SHELLCHECK: ${{ inputs.fail_on_shellcheck }}
         run: |
           set -euo pipefail
           mapfile -t FILES < <(find . -path './.git' -prune -o -path './node_modules' -prune -o -path './vendor' -prune -o -type f \( -name '*.sh' -o -name '*.bash' \) -print)
@@ -497,7 +515,7 @@ jobs:
             echo "status=passed" >> "$GITHUB_OUTPUT"
           else
             echo "status=failed" >> "$GITHUB_OUTPUT"
-            if [ "${{ inputs.fail_on_shellcheck }}" = "true" ]; then
+            if [ "$FAIL_ON_SHELLCHECK" = "true" ]; then
               exit 1
             fi
           fi
@@ -566,31 +584,49 @@ jobs:
     steps:
       - name: Write GitHub Actions job summary
         shell: bash
+        env:
+          RES_SECRET: ${{ needs.secret-scan.result }}
+          SECRET_COUNT: ${{ needs.secret-scan.outputs.secret_count || 'n/a' }}
+          ENV_COUNT: ${{ needs.secret-scan.outputs.env_files_count || 'n/a' }}
+          RES_SEMGREP: ${{ needs.sast-semgrep.result }}
+          SG_ERRORS: ${{ needs.sast-semgrep.outputs.errors || 'n/a' }}
+          SG_WARNINGS: ${{ needs.sast-semgrep.outputs.warnings || 'n/a' }}
+          RES_TRIVY: ${{ needs.trivy-scan.result }}
+          TR_CRIT: ${{ needs.trivy-scan.outputs.critical_count || 'n/a' }}
+          TR_HIGH: ${{ needs.trivy-scan.outputs.high_count || 'n/a' }}
+          TR_SEC: ${{ needs.trivy-scan.outputs.secret_count || 'n/a' }}
+          TR_MIS: ${{ needs.trivy-scan.outputs.misconfig_count || 'n/a' }}
+          RES_IAC: ${{ needs.iac-and-config-lint.result }}
+          ST_ACTIONLINT: ${{ needs.iac-and-config-lint.outputs.actionlint_status || 'skipped' }}
+          ST_SHELLCHECK: ${{ needs.iac-and-config-lint.outputs.shellcheck_status || 'skipped' }}
+          ST_HADOLINT: ${{ needs.iac-and-config-lint.outputs.hadolint_status || 'skipped' }}
+          ST_CONFIG: ${{ needs.iac-and-config-lint.outputs.config_status || 'skipped' }}
+          IS_FORK_PR: ${{ needs.detect.outputs.is_fork_pr }}
         run: |
           {
             echo "## Automated Security Review Summary"
             echo ""
             echo "| Check | Status | Details |"
             echo "| :--- | :--- | :--- |"
-            echo "| Gitleaks Secret Scan | \`${{ needs.secret-scan.result }}\` | Secrets: \`${{ needs.secret-scan.outputs.secret_count || 'n/a' }}\`, Tracked \`.env\`: \`${{ needs.secret-scan.outputs.env_files_count || 'n/a' }}\` |"
-            echo "| Semgrep SAST | \`${{ needs.sast-semgrep.result }}\` | Errors: \`${{ needs.sast-semgrep.outputs.errors || 'n/a' }}\`, Warnings: \`${{ needs.sast-semgrep.outputs.warnings || 'n/a' }}\` |"
-            echo "| Trivy (Vuln/Secret/Misconfig) | \`${{ needs.trivy-scan.result }}\` | Critical: \`${{ needs.trivy-scan.outputs.critical_count || 'n/a' }}\`, High: \`${{ needs.trivy-scan.outputs.high_count || 'n/a' }}\`, Secrets: \`${{ needs.trivy-scan.outputs.secret_count || 'n/a' }}\`, Misconfig: \`${{ needs.trivy-scan.outputs.misconfig_count || 'n/a' }}\` |"
-            echo "| actionlint | \`${{ needs.iac-and-config-lint.outputs.actionlint_status || 'skipped' }}\` | GitHub Actions workflows |"
-            echo "| ShellCheck | \`${{ needs.iac-and-config-lint.outputs.shellcheck_status || 'skipped' }}\` | Shell scripts |"
-            echo "| Hadolint | \`${{ needs.iac-and-config-lint.outputs.hadolint_status || 'skipped' }}\` | Dockerfiles |"
-            echo "| YAML/JSON Validation | \`${{ needs.iac-and-config-lint.outputs.config_status || 'skipped' }}\` | Config syntax |"
+            echo "| Gitleaks Secret Scan | \`${RES_SECRET}\` | Secrets: \`${SECRET_COUNT}\`, Tracked \`.env\`: \`${ENV_COUNT}\` |"
+            echo "| Semgrep SAST | \`${RES_SEMGREP}\` | Errors: \`${SG_ERRORS}\`, Warnings: \`${SG_WARNINGS}\` |"
+            echo "| Trivy (Vuln/Secret/Misconfig) | \`${RES_TRIVY}\` | Critical: \`${TR_CRIT}\`, High: \`${TR_HIGH}\`, Secrets: \`${TR_SEC}\`, Misconfig: \`${TR_MIS}\` |"
+            echo "| actionlint | \`${ST_ACTIONLINT}\` | GitHub Actions workflows |"
+            echo "| ShellCheck | \`${ST_SHELLCHECK}\` | Shell scripts |"
+            echo "| Hadolint | \`${ST_HADOLINT}\` | Dockerfiles |"
+            echo "| YAML/JSON Validation | \`${ST_CONFIG}\` | Config syntax |"
             echo ""
             echo "_Note: \`skipped\` indicates no matching files were detected. A skipped check is not reported as passed._"
-            if [ "${{ needs.detect.outputs.is_fork_pr }}" = "true" ]; then
+            if [ "$IS_FORK_PR" = "true" ]; then
               echo ""
               echo "> **Fork PR detected:** SARIF upload was skipped to respect read-only fork permissions. Reports remain available as workflow artifacts."
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
-          if [ "${{ needs.secret-scan.result }}" = "failure" ] || \
-             [ "${{ needs.sast-semgrep.result }}" = "failure" ] || \
-             [ "${{ needs.trivy-scan.result }}" = "failure" ] || \
-             [ "${{ needs.iac-and-config-lint.result }}" = "failure" ]; then
+          if [ "$RES_SECRET" = "failure" ] || \
+             [ "$RES_SEMGREP" = "failure" ] || \
+             [ "$RES_TRIVY" = "failure" ] || \
+             [ "$RES_IAC" = "failure" ]; then
             echo "::error::One or more mandatory security jobs failed. Review the job summary and artifacts above."
             exit 1
           fi
