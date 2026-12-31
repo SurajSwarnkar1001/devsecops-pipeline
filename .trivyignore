@@ -1,0 +1,11 @@
+# Trivy ignore file
+# ------------------------------------------------------------------------------
+# Do NOT suppress vulnerabilities without a documented justification, owner,
+# and expiration date. Keep this file clean by default.
+#
+# Example entry format:
+# CVE-2024-XXXXX  # Reason: not reachable in this app | Owner: @team | Expires: 2027-03-31
+#
+# For secret or misconfiguration exceptions, use the rule ID:
+# DS002  # Reason: container intentionally runs as root for local dev tool
+# ------------------------------------------------------------------------------

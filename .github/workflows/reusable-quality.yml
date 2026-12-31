@@ -1,0 +1,504 @@
+name: "Reusable Code Quality Pipeline"
+
+on:
+  workflow_call:
+    inputs:
+      run_tests:
+        description: "Run existing project test suites when explicitly configured."
+        type: boolean
+        required: false
+        default: true
+      run_build:
+        description: "Run existing project build steps when explicitly configured."
+        type: boolean
+        required: false
+        default: true
+      fail_on_quality_error:
+        description: "Fail the workflow when required linters, tests, or builds fail."
+        type: boolean
+        required: false
+        default: true
+      node_version:
+        description: "Node.js version to use when package.json is detected."
+        type: string
+        required: false
+        default: "22"
+      python_version:
+        description: "Python version to use when Python files/manifests are detected."
+        type: string
+        required: false
+        default: "3.12"
+      go_version:
+        description: "Go version to use when go.mod is detected."
+        type: string
+        required: false
+        default: "stable"
+      java_version:
+        description: "Java JDK version to use when Maven/Gradle manifests are detected."
+        type: string
+        required: false
+        default: "21"
+      dotnet_version:
+        description: ".NET SDK version to use when .csproj/.sln files are detected."
+        type: string
+        required: false
+        default: "8.0.x"
+      php_version:
+        description: "PHP version to use when composer.json or .php files are detected."
+        type: string
+        required: false
+        default: "8.3"
+
+permissions:
+  contents: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+jobs:
+  detect:
+    name: "Detect Languages & Manifests"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      has_js_ts: ${{ steps.scan.outputs.has_js_ts }}
+      has_python: ${{ steps.scan.outputs.has_python }}
+      has_java_kotlin: ${{ steps.scan.outputs.has_java_kotlin }}
+      has_go: ${{ steps.scan.outputs.has_go }}
+      has_rust: ${{ steps.scan.outputs.has_rust }}
+      has_php: ${{ steps.scan.outputs.has_php }}
+      has_dotnet: ${{ steps.scan.outputs.has_dotnet }}
+      has_cpp: ${{ steps.scan.outputs.has_cpp }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Detect project languages
+        id: scan
+        shell: bash
+        run: |
+          set -euo pipefail
+          has_match() {
+            if [ -n "$(find . -path './.git' -prune -o -path './node_modules' -prune -o -path './vendor' -prune -o "$@" -print -quit 2>/dev/null)" ]; then
+              echo "true"
+            else
+              echo "false"
+            fi
+          }
+
+          echo "has_js_ts=$(has_match -type f -name 'package.json')" >> "$GITHUB_OUTPUT"
+          echo "has_python=$(has_match -type f \( -name '*.py' -o -name 'pyproject.toml' -o -name 'requirements*.txt' \))" >> "$GITHUB_OUTPUT"
+          echo "has_java_kotlin=$(has_match -type f \( -name 'pom.xml' -o -name 'build.gradle' -o -name 'build.gradle.kts' \))" >> "$GITHUB_OUTPUT"
+          echo "has_go=$(has_match -type f -name 'go.mod')" >> "$GITHUB_OUTPUT"
+          echo "has_rust=$(has_match -type f -name 'Cargo.toml')" >> "$GITHUB_OUTPUT"
+          echo "has_php=$(has_match -type f \( -name 'composer.json' -o -name '*.php' \))" >> "$GITHUB_OUTPUT"
+          echo "has_dotnet=$(has_match -type f \( -name '*.csproj' -o -name '*.sln' \))" >> "$GITHUB_OUTPUT"
+          echo "has_cpp=$(has_match -type f \( -name '*.c' -o -name '*.cc' -o -name '*.cpp' -o -name '*.cxx' -o -name 'CMakeLists.txt' \))" >> "$GITHUB_OUTPUT"
+
+  quality-js-ts:
+    name: "Quality (JS/TS/React/Node)"
+    needs: detect
+    if: needs.detect.outputs.has_js_ts == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    continue-on-error: ${{ !inputs.fail_on_quality_error }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ inputs.node_version }}
+          cache: ${{ hashFiles('package-lock.json') != '' && 'npm' || '' }}
+
+      - name: Install dependencies (if lockfile exists)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f package-lock.json ]; then
+            npm ci
+          elif [ -f yarn.lock ]; then
+            corepack enable && yarn install --frozen-lockfile
+          elif [ -f pnpm-lock.yaml ]; then
+            corepack enable && pnpm install --frozen-lockfile
+          elif [ -f package.json ]; then
+            echo "No root lockfile found; skipping dependency install."
+          fi
+
+      - name: Run ESLint (if configured)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -f package.json ]; then
+            echo "No root package.json; skipping ESLint."
+            exit 0
+          fi
+          HAS_LINT=$(node -e "const p=require('./package.json'); console.log(Boolean(p.scripts && p.scripts.lint));")
+          if [ "$HAS_LINT" = "true" ]; then
+            npm run lint
+          elif [ -f .eslintrc ] || [ -f .eslintrc.json ] || [ -f .eslintrc.js ] || [ -f eslint.config.js ] || [ -f eslint.config.mjs ]; then
+            npx --no-install eslint .
+          else
+            echo "ESLint not configured in this project; skipping."
+          fi
+
+      - name: Run build (if configured)
+        if: inputs.run_build
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f package.json ]; then
+            HAS_BUILD=$(node -e "const p=require('./package.json'); console.log(Boolean(p.scripts && p.scripts.build));")
+            if [ "$HAS_BUILD" = "true" ]; then
+              npm run build
+            else
+              echo "No build script defined in package.json; skipping."
+            fi
+          fi
+
+      - name: Run tests (if configured)
+        if: inputs.run_tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f package.json ]; then
+            TEST_SCRIPT=$(node -e "const p=require('./package.json'); console.log((p.scripts && p.scripts.test) || '');")
+            if [ -n "$TEST_SCRIPT" ] && ! echo "$TEST_SCRIPT" | grep -q "no test specified"; then
+              npm test
+            else
+              echo "No real test script defined in package.json; skipping."
+            fi
+          fi
+
+  quality-python:
+    name: "Quality (Python)"
+    needs: detect
+    if: needs.detect.outputs.has_python == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    continue-on-error: ${{ !inputs.fail_on_quality_error }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ inputs.python_version }}
+
+      - name: Install Ruff and run lint check
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip ruff
+          ruff check .
+
+      - name: Run pytest (only if tests and pytest config exist)
+        if: inputs.run_tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          HAS_TESTS=$(find . -path './.git' -prune -o -type f \( -name 'test_*.py' -o -name '*_test.py' \) -print -quit)
+          if [ -z "$HAS_TESTS" ]; then
+            echo "No Python test files detected; skipping pytest."
+            exit 0
+          fi
+          if [ -f requirements.txt ]; then
+            pip install -r requirements.txt
+          fi
+          if [ -f pytest.ini ] || [ -f conftest.py ] || grep -qs "pytest" pyproject.toml setup.cfg 2>/dev/null; then
+            pip install pytest
+            pytest
+          else
+            echo "No pytest configuration detected; skipping pytest."
+          fi
+
+  quality-java-kotlin:
+    name: "Quality (Java/Kotlin)"
+    needs: detect
+    if: needs.detect.outputs.has_java_kotlin == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    continue-on-error: ${{ !inputs.fail_on_quality_error }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Java
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: "temurin"
+          java-version: ${{ inputs.java_version }}
+
+      - name: Run Maven/Gradle checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f pom.xml ]; then
+            MVN="mvn"
+            [ -f mvnw ] && chmod +x mvnw && MVN="./mvnw"
+            if [ "${{ inputs.run_build }}" = "true" ]; then
+              $MVN -B compile
+            fi
+            if grep -q "maven-checkstyle-plugin" pom.xml; then
+              $MVN -B checkstyle:check
+            else
+              echo "Checkstyle plugin not configured in pom.xml; skipping."
+            fi
+            if grep -q "spotbugs-maven-plugin" pom.xml; then
+              $MVN -B spotbugs:check
+            else
+              echo "SpotBugs plugin not configured in pom.xml; skipping."
+            fi
+            if [ "${{ inputs.run_tests }}" = "true" ]; then
+              $MVN -B test
+            fi
+          elif [ -f build.gradle ] || [ -f build.gradle.kts ]; then
+            GRADLE="gradle"
+            [ -f gradlew ] && chmod +x gradlew && GRADLE="./gradlew"
+            TASKS=()
+            [ "${{ inputs.run_build }}" = "true" ] && TASKS+=("assemble")
+            [ "${{ inputs.run_tests }}" = "true" ] && TASKS+=("check")
+            if [ "${#TASKS[@]}" -gt 0 ]; then
+              $GRADLE "${TASKS[@]}" --no-daemon
+            fi
+          fi
+
+  quality-go:
+    name: "Quality (Go)"
+    needs: detect
+    if: needs.detect.outputs.has_go == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    continue-on-error: ${{ !inputs.fail_on_quality_error }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ inputs.go_version }}
+
+      - name: Run go vet
+        shell: bash
+        run: go vet ./...
+
+      - name: Run go build
+        if: inputs.run_build
+        shell: bash
+        run: go build ./...
+
+      - name: Run go test (if test files exist)
+        if: inputs.run_tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "$(find . -path './.git' -prune -o -name '*_test.go' -print -quit)" ]; then
+            go test ./...
+          else
+            echo "No *_test.go files detected; skipping go test."
+          fi
+
+  quality-rust:
+    name: "Quality (Rust)"
+    needs: detect
+    if: needs.detect.outputs.has_rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    continue-on-error: ${{ !inputs.fail_on_quality_error }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Ensure clippy component is installed
+        shell: bash
+        run: rustup component add clippy
+
+      - name: Run cargo clippy
+        shell: bash
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run cargo build
+        if: inputs.run_build
+        shell: bash
+        run: cargo build
+
+      - name: Run cargo test
+        if: inputs.run_tests
+        shell: bash
+        run: cargo test
+
+  quality-php:
+    name: "Quality (PHP)"
+    needs: detect
+    if: needs.detect.outputs.has_php == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    continue-on-error: ${{ !inputs.fail_on_quality_error }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up PHP
+        uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # 2.41.0
+        with:
+          php-version: ${{ inputs.php_version }}
+          tools: phpcs
+
+      - name: PHP syntax lint
+        shell: bash
+        run: |
+          set -euo pipefail
+          find . -path './.git' -prune -o -path './vendor' -prune -o -name '*.php' -exec php -l {} \;
+
+      - name: Run PHP_CodeSniffer (if configured)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f phpcs.xml ] || [ -f phpcs.xml.dist ] || [ -f .phpcs.xml ]; then
+            phpcs
+          else
+            echo "No PHP_CodeSniffer config detected; skipping phpcs."
+          fi
+
+      - name: Run PHPUnit (if configured)
+        if: inputs.run_tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f vendor/bin/phpunit ] && { [ -f phpunit.xml ] || [ -f phpunit.xml.dist ]; }; then
+            vendor/bin/phpunit
+          else
+            echo "PHPUnit not configured; skipping."
+          fi
+
+  quality-dotnet:
+    name: "Quality (C# / .NET)"
+    needs: detect
+    if: needs.detect.outputs.has_dotnet == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    continue-on-error: ${{ !inputs.fail_on_quality_error }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: ${{ inputs.dotnet_version }}
+
+      - name: Restore dependencies
+        shell: bash
+        run: dotnet restore
+
+      - name: Verify formatting (dotnet format)
+        shell: bash
+        run: dotnet format --verify-no-changes
+
+      - name: Build solution/project
+        if: inputs.run_build
+        shell: bash
+        run: dotnet build --no-restore
+
+      - name: Run tests
+        if: inputs.run_tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          if find . -path './.git' -prune -o -name '*.csproj' -exec grep -lE 'Microsoft\.NET\.Test\.Sdk|xunit|nunit|MSTest' {} + | grep -q .; then
+            dotnet test --no-build --verbosity normal
+          else
+            echo "No .NET test project detected; skipping dotnet test."
+          fi
+
+  quality-cpp:
+    name: "Quality (C/C++)"
+    needs: detect
+    if: needs.detect.outputs.has_cpp == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    continue-on-error: ${{ !inputs.fail_on_quality_error }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install and run cppcheck
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cppcheck
+          cppcheck --enable=warning,style,performance,portability --error-exitcode=1 --inline-suppr \
+            -i .git -i build -i third_party -i vendor .
+
+  quality-summary:
+    name: "Code Quality Summary"
+    if: always()
+    needs:
+      - detect
+      - quality-js-ts
+      - quality-python
+      - quality-java-kotlin
+      - quality-go
+      - quality-rust
+      - quality-php
+      - quality-dotnet
+      - quality-cpp
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Write code quality summary
+        shell: bash
+        run: |
+          {
+            echo "## Automated Code Quality Summary"
+            echo ""
+            echo "| Ecosystem | Status | Tools |"
+            echo "| :--- | :--- | :--- |"
+            echo "| JS / TS / React / Node | \`${{ needs.quality-js-ts.result }}\` | ESLint, build, test (if configured) |"
+            echo "| Python | \`${{ needs.quality-python.result }}\` | Ruff, pytest (if configured) |"
+            echo "| Java / Kotlin | \`${{ needs.quality-java-kotlin.result }}\` | Maven/Gradle, Checkstyle, SpotBugs, test |"
+            echo "| Go | \`${{ needs.quality-go.result }}\` | go vet, go build, go test |"
+            echo "| Rust | \`${{ needs.quality-rust.result }}\` | clippy, cargo build, cargo test |"
+            echo "| PHP | \`${{ needs.quality-php.result }}\` | php -l, phpcs, phpunit (if configured) |"
+            echo "| C# / .NET | \`${{ needs.quality-dotnet.result }}\` | dotnet format, build, test |"
+            echo "| C / C++ | \`${{ needs.quality-cpp.result }}\` | cppcheck |"
+            echo ""
+            echo "_Note: \`skipped\` indicates the language manifest/files were not detected._"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          for RES in \
+            "${{ needs.quality-js-ts.result }}" \
+            "${{ needs.quality-python.result }}" \
+            "${{ needs.quality-java-kotlin.result }}" \
+            "${{ needs.quality-go.result }}" \
+            "${{ needs.quality-rust.result }}" \
+            "${{ needs.quality-php.result }}" \
+            "${{ needs.quality-dotnet.result }}" \
+            "${{ needs.quality-cpp.result }}"; do
+            if [ "$RES" = "failure" ]; then
+              echo "::error::One or more code quality jobs failed."
+              exit 1
+            fi
+          done

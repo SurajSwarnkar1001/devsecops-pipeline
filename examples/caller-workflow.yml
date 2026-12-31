@@ -1,0 +1,58 @@
+# ==============================================================================
+# Example Caller Workflow for External Repositories
+# ==============================================================================
+# Copy this file to `.github/workflows/devsecops.yml` in any target repository
+# and replace `<OWNER>/<REPO>@<COMMIT_SHA>` with the central DevSecOps repo
+# (pin to a full 40-character commit SHA or release tag for security).
+#
+# Note: The central repository must be public (or inside the same enterprise/org
+# with GitHub Actions access enabled for reusable workflows).
+# ==============================================================================
+
+name: "DevSecOps Pipeline"
+
+on:
+  push:
+    branches: ["main", "master"]
+  pull_request:
+    branches: ["main", "master"]
+  schedule:
+    - cron: "0 3 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  security:
+    name: "Security Review"
+    uses: <OWNER>/<REPO>/.github/workflows/reusable-security.yml@<COMMIT_SHA>
+    with:
+      fail_on_secrets: true
+      fail_on_critical: true
+      max_high_vulnerabilities: 0
+      fail_on_semgrep_error: true
+      semgrep_configs: "p/security-audit p/owasp-top-ten p/secrets"
+      trivy_severity: "CRITICAL,HIGH"
+      upload_sarif: true
+
+  dependency-audit:
+    name: "Dependency Audit"
+    uses: <OWNER>/<REPO>/.github/workflows/reusable-dependency-audit.yml@<COMMIT_SHA>
+    with:
+      fail_on_critical: true
+      max_high_vulnerabilities: 0
+      upload_sarif: true
+
+  code-quality:
+    name: "Code Quality"
+    uses: <OWNER>/<REPO>/.github/workflows/reusable-quality.yml@<COMMIT_SHA>
+    with:
+      run_tests: true
+      run_build: true
+      fail_on_quality_error: true

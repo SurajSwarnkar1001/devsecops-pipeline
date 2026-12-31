@@ -1,0 +1,55 @@
+# Semgrep ignore patterns
+# Excludes generated code, dependencies, build artifacts, and binary assets.
+
+# Version control
+.git/
+
+# Dependency directories
+node_modules/
+vendor/
+.venv/
+venv/
+__pycache__/
+*.egg-info/
+target/
+.gradle/
+.m2/
+bin/
+obj/
+packages/
+
+# Build & coverage outputs
+dist/
+build/
+out/
+coverage/
+.next/
+.nuxt/
+htmlcov/
+
+# Minified / bundled assets
+*.min.js
+*.min.css
+*.bundle.js
+*.map
+
+# Lockfiles (scanned by dependency audit tools, not SAST)
+package-lock.json
+yarn.lock
+pnpm-lock.yaml
+poetry.lock
+Pipfile.lock
+Cargo.lock
+composer.lock
+go.sum
+
+# Documentation & media
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.svg
+*.ico
+*.woff
+*.woff2
+*.pdf

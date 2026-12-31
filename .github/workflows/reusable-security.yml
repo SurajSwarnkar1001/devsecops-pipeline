@@ -1,0 +1,596 @@
+name: "Reusable Security Pipeline"
+
+on:
+  workflow_call:
+    inputs:
+      fail_on_secrets:
+        description: "Fail the workflow if hardcoded secrets or committed .env files are found."
+        type: boolean
+        required: false
+        default: true
+      fail_on_critical:
+        description: "Fail the workflow if CRITICAL severity vulnerabilities are detected."
+        type: boolean
+        required: false
+        default: true
+      max_high_vulnerabilities:
+        description: "Maximum allowed HIGH severity vulnerabilities before failing."
+        type: number
+        required: false
+        default: 0
+      fail_on_semgrep_error:
+        description: "Fail the workflow if Semgrep reports ERROR severity findings."
+        type: boolean
+        required: false
+        default: true
+      semgrep_configs:
+        description: "Space-separated Semgrep open-source rulesets (no paid token required)."
+        type: string
+        required: false
+        default: "p/security-audit p/owasp-top-ten p/secrets"
+      trivy_severity:
+        description: "Comma-separated severity levels evaluated by Trivy."
+        type: string
+        required: false
+        default: "CRITICAL,HIGH"
+      fail_on_shellcheck:
+        description: "Fail when ShellCheck reports issues."
+        type: boolean
+        required: false
+        default: true
+      fail_on_hadolint:
+        description: "Fail when Hadolint reports issues in Dockerfiles."
+        type: boolean
+        required: false
+        default: true
+      fail_on_actionlint:
+        description: "Fail when actionlint reports issues in GitHub Actions workflows."
+        type: boolean
+        required: false
+        default: true
+      upload_sarif:
+        description: "Upload SARIF reports to GitHub Code Scanning when permissions allow."
+        type: boolean
+        required: false
+        default: true
+      artifact_retention_days:
+        description: "Days to retain downloadable scan report artifacts."
+        type: number
+        required: false
+        default: 14
+
+permissions:
+  contents: read
+
+env:
+  GITLEAKS_VERSION: "8.30.1"
+  ACTIONLINT_VERSION: "1.7.12"
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+jobs:
+  detect:
+    name: "Detect Security Targets"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      has_shell: ${{ steps.scan.outputs.has_shell }}
+      has_docker: ${{ steps.scan.outputs.has_docker }}
+      has_workflows: ${{ steps.scan.outputs.has_workflows }}
+      has_yaml: ${{ steps.scan.outputs.has_yaml }}
+      has_json: ${{ steps.scan.outputs.has_json }}
+      is_fork_pr: ${{ steps.scan.outputs.is_fork_pr }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Detect relevant files and PR trust level
+        id: scan
+        shell: bash
+        run: |
+          set -euo pipefail
+          has_match() {
+            if [ -n "$(find . -path './.git' -prune -o -path './node_modules' -prune -o -path './vendor' -prune -o "$@" -print -quit 2>/dev/null)" ]; then
+              echo "true"
+            else
+              echo "false"
+            fi
+          }
+
+          echo "has_shell=$(has_match -type f \( -name '*.sh' -o -name '*.bash' \))" >> "$GITHUB_OUTPUT"
+          echo "has_docker=$(has_match -type f \( -name 'Dockerfile' -o -name 'Dockerfile.*' -o -name '*.Dockerfile' \))" >> "$GITHUB_OUTPUT"
+          if [ -d ".github/workflows" ] && [ -n "$(find .github/workflows -type f \( -name '*.yml' -o -name '*.yaml' \) -print -quit)" ]; then
+            echo "has_workflows=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_workflows=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "has_yaml=$(has_match -type f \( -name '*.yml' -o -name '*.yaml' \))" >> "$GITHUB_OUTPUT"
+          echo "has_json=$(has_match -type f -name '*.json')" >> "$GITHUB_OUTPUT"
+
+          if [ "${{ github.event_name }}" = "pull_request" ] && [ "${{ github.event.pull_request.head.repo.full_name }}" != "${{ github.repository }}" ]; then
+            echo "is_fork_pr=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "is_fork_pr=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  secret-scan:
+    name: "Secret Scan (Gitleaks)"
+    needs: detect
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      security-events: write
+    outputs:
+      status: ${{ steps.gitleaks.outputs.status }}
+      secret_count: ${{ steps.gitleaks.outputs.secret_count }}
+      env_files_count: ${{ steps.envcheck.outputs.env_files_count }}
+    steps:
+      - name: Checkout repository (full history)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Gitleaks CLI with SHA-256 verification
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARCHIVE="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          CHECKSUMS="gitleaks_${GITLEAKS_VERSION}_checksums.txt"
+          BASE_URL="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}"
+          curl -sSL -o "/tmp/${ARCHIVE}" "${BASE_URL}/${ARCHIVE}"
+          curl -sSL -o "/tmp/${CHECKSUMS}" "${BASE_URL}/${CHECKSUMS}"
+          (cd /tmp && grep " ${ARCHIVE}$" "${CHECKSUMS}" | sha256sum -c -)
+          tar -xzf "/tmp/${ARCHIVE}" -C /usr/local/bin gitleaks
+          chmod +x /usr/local/bin/gitleaks
+          gitleaks version
+
+      - name: Run Gitleaks (redacted output)
+        id: gitleaks
+        shell: bash
+        run: |
+          set -uo pipefail
+          mkdir -p reports
+          gitleaks detect \
+            --source=. \
+            --redact \
+            --report-format=json \
+            --report-path=reports/gitleaks.json \
+            --exit-code=1
+          RC=$?
+
+          gitleaks detect \
+            --source=. \
+            --redact \
+            --report-format=sarif \
+            --report-path=reports/gitleaks.sarif \
+            --exit-code=0 || true
+
+          COUNT=0
+          if [ -f reports/gitleaks.json ]; then
+            COUNT=$(python3 -c 'import json; d=json.load(open("reports/gitleaks.json")); print(len(d) if isinstance(d, list) else 0)')
+          fi
+          echo "secret_count=${COUNT}" >> "$GITHUB_OUTPUT"
+
+          if [ "$RC" -eq 0 ] && [ "$COUNT" -eq 0 ]; then
+            echo "status=passed" >> "$GITHUB_OUTPUT"
+          elif [ "$RC" -eq 1 ] || [ "$COUNT" -gt 0 ]; then
+            echo "status=failed" >> "$GITHUB_OUTPUT"
+            echo "::error::Gitleaks detected ${COUNT} potential secret(s). Values are redacted; inspect the report artifact or SARIF results and rotate exposed credentials immediately."
+          else
+            echo "status=error" >> "$GITHUB_OUTPUT"
+            echo "::error::Gitleaks failed unexpectedly with exit code ${RC}."
+            exit "$RC"
+          fi
+
+      - name: Check for committed environment files
+        id: envcheck
+        shell: bash
+        run: |
+          set -euo pipefail
+          ENV_FILES=$(git ls-files | grep -E '(^|/)\.env(\.[^/]+)?$' | grep -Ev '\.(example|sample|template|dist|test)$' || true)
+          if [ -n "$ENV_FILES" ]; then
+            COUNT=$(echo "$ENV_FILES" | wc -l | tr -d ' ')
+            echo "env_files_count=${COUNT}" >> "$GITHUB_OUTPUT"
+            echo "::error::Detected ${COUNT} tracked environment file(s): $(echo "$ENV_FILES" | tr '\n' ' ')"
+          else
+            echo "env_files_count=0" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload Gitleaks report artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gitleaks-report
+          path: reports/gitleaks.*
+          retention-days: ${{ inputs.artifact_retention_days }}
+          if-no-files-found: ignore
+
+      - name: Upload Gitleaks SARIF to Code Scanning
+        if: always() && inputs.upload_sarif && needs.detect.outputs.is_fork_pr != 'true' && hashFiles('reports/gitleaks.sarif') != ''
+        uses: github/codeql-action/upload-sarif@85fbd84f16fa50e45d9220231f4d97196476e3bf # codeql-bundle-v2.27.7
+        continue-on-error: true
+        with:
+          sarif_file: reports/gitleaks.sarif
+          category: gitleaks
+
+      - name: Enforce secret scan policy
+        if: inputs.fail_on_secrets
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ steps.gitleaks.outputs.status }}" != "passed" ] || [ "${{ steps.envcheck.outputs.env_files_count }}" -gt 0 ]; then
+            echo "::error::Secret scan policy failed (secrets=${{ steps.gitleaks.outputs.secret_count }}, tracked_env_files=${{ steps.envcheck.outputs.env_files_count }})."
+            exit 1
+          fi
+
+  sast-semgrep:
+    name: "SAST Scan (Semgrep)"
+    needs: detect
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      security-events: write
+    outputs:
+      status: ${{ steps.semgrep.outputs.status }}
+      errors: ${{ steps.semgrep.outputs.errors }}
+      warnings: ${{ steps.semgrep.outputs.warnings }}
+      total: ${{ steps.semgrep.outputs.total }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install Semgrep (open-source CLI)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          pip install "semgrep>=1.100.0"
+
+      - name: Run Semgrep security rulesets
+        id: semgrep
+        shell: bash
+        env:
+          SEMGREP_CONFIGS: ${{ inputs.semgrep_configs }}
+        run: |
+          set -uo pipefail
+          mkdir -p reports
+          CONFIG_ARGS=()
+          for cfg in $SEMGREP_CONFIGS; do
+            CONFIG_ARGS+=(--config "$cfg")
+          done
+
+          semgrep scan \
+            "${CONFIG_ARGS[@]}" \
+            --metrics=off \
+            --no-git-ignore \
+            --json-output=reports/semgrep.json \
+            --sarif-output=reports/semgrep.sarif \
+            .
+          RC=$?
+
+          if [ ! -f reports/semgrep.json ]; then
+            echo "status=error" >> "$GITHUB_OUTPUT"
+            echo "::error::Semgrep did not produce a report (exit code ${RC})."
+            exit 1
+          fi
+
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          data = json.load(open("reports/semgrep.json"))
+          results = data.get("results", [])
+          errors = sum(1 for r in results if r.get("extra", {}).get("severity", "").upper() == "ERROR")
+          warnings = sum(1 for r in results if r.get("extra", {}).get("severity", "").upper() == "WARNING")
+          print(f"errors={errors}")
+          print(f"warnings={warnings}")
+          print(f"total={len(results)}")
+          print("status=failed" if errors > 0 else "status=passed")
+          PY
+
+          if [ "$RC" -ne 0 ] && [ "$RC" -ne 1 ]; then
+            echo "::error::Semgrep exited with unexpected code ${RC}."
+            exit "$RC"
+          fi
+
+      - name: Upload Semgrep report artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: semgrep-report
+          path: reports/semgrep.*
+          retention-days: ${{ inputs.artifact_retention_days }}
+          if-no-files-found: ignore
+
+      - name: Upload Semgrep SARIF to Code Scanning
+        if: always() && inputs.upload_sarif && needs.detect.outputs.is_fork_pr != 'true' && hashFiles('reports/semgrep.sarif') != ''
+        uses: github/codeql-action/upload-sarif@85fbd84f16fa50e45d9220231f4d97196476e3bf # codeql-bundle-v2.27.7
+        continue-on-error: true
+        with:
+          sarif_file: reports/semgrep.sarif
+          category: semgrep
+
+      - name: Enforce Semgrep policy
+        if: inputs.fail_on_semgrep_error
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ steps.semgrep.outputs.errors }}" -gt 0 ]; then
+            echo "::error::Semgrep found ${{ steps.semgrep.outputs.errors }} ERROR-severity security issue(s)."
+            exit 1
+          fi
+
+  trivy-scan:
+    name: "Trivy (Vulns, Secrets, Misconfig)"
+    needs: detect
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      security-events: write
+    outputs:
+      status: ${{ steps.eval.outputs.status }}
+      critical_count: ${{ steps.eval.outputs.critical_count }}
+      high_count: ${{ steps.eval.outputs.high_count }}
+      secret_count: ${{ steps.eval.outputs.secret_count }}
+      misconfig_count: ${{ steps.eval.outputs.misconfig_count }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run Trivy filesystem scan (JSON)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: "fs"
+          scan-ref: "."
+          scanners: "vuln,secret,misconfig"
+          severity: ${{ inputs.trivy_severity }}
+          format: "json"
+          output: "reports/trivy.json"
+          exit-code: "0"
+          trivyignores: ".trivyignore"
+
+      - name: Run Trivy filesystem scan (SARIF)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: "fs"
+          scan-ref: "."
+          scanners: "vuln,secret,misconfig"
+          severity: ${{ inputs.trivy_severity }}
+          format: "sarif"
+          output: "reports/trivy.sarif"
+          exit-code: "0"
+          trivyignores: ".trivyignore"
+
+      - name: Evaluate Trivy findings against policy
+        id: eval
+        shell: bash
+        env:
+          FAIL_ON_CRITICAL: ${{ inputs.fail_on_critical }}
+          FAIL_ON_SECRETS: ${{ inputs.fail_on_secrets }}
+          MAX_HIGH: ${{ inputs.max_high_vulnerabilities }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, sys
+
+          with open("reports/trivy.json", "r", encoding="utf-8") as f:
+              data = json.load(f)
+
+          crit = high = secrets = misconfig = 0
+          for result in data.get("Results") or []:
+              for v in result.get("Vulnerabilities") or []:
+                  sev = v.get("Severity", "").upper()
+                  if sev == "CRITICAL":
+                      crit += 1
+                  elif sev == "HIGH":
+                      high += 1
+              for s in result.get("Secrets") or []:
+                  secrets += 1
+              for m in result.get("Misconfigurations") or []:
+                  sev = m.get("Severity", "").upper()
+                  if sev in ("CRITICAL", "HIGH"):
+                      misconfig += 1
+
+          fail_crit = os.environ.get("FAIL_ON_CRITICAL", "true").lower() == "true"
+          fail_sec = os.environ.get("FAIL_ON_SECRETS", "true").lower() == "true"
+          max_high = int(os.environ.get("MAX_HIGH", "0"))
+
+          failed = (fail_crit and crit > 0) or (fail_sec and secrets > 0) or (high > max_high)
+          status = "failed" if failed else "passed"
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"critical_count={crit}\n")
+              out.write(f"high_count={high}\n")
+              out.write(f"secret_count={secrets}\n")
+              out.write(f"misconfig_count={misconfig}\n")
+              out.write(f"status={status}\n")
+
+          if failed:
+              print(
+                  f"::error::Trivy policy violation: critical={crit}, high={high} (max={max_high}), secrets={secrets}, misconfig(CRIT/HIGH)={misconfig}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          PY
+
+      - name: Upload Trivy report artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: trivy-security-report
+          path: reports/trivy.*
+          retention-days: ${{ inputs.artifact_retention_days }}
+          if-no-files-found: ignore
+
+      - name: Upload Trivy SARIF to Code Scanning
+        if: always() && inputs.upload_sarif && needs.detect.outputs.is_fork_pr != 'true' && hashFiles('reports/trivy.sarif') != ''
+        uses: github/codeql-action/upload-sarif@85fbd84f16fa50e45d9220231f4d97196476e3bf # codeql-bundle-v2.27.7
+        continue-on-error: true
+        with:
+          sarif_file: reports/trivy.sarif
+          category: trivy-security
+
+  iac-and-config-lint:
+    name: "IaC, Scripts & Config Lint"
+    needs: detect
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      actionlint_status: ${{ steps.actionlint.outputs.status || 'skipped' }}
+      shellcheck_status: ${{ steps.shellcheck.outputs.status || 'skipped' }}
+      hadolint_status: ${{ steps.hadolint.outputs.status || 'skipped' }}
+      config_status: ${{ steps.config_validate.outputs.status || 'skipped' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run actionlint on GitHub Actions workflows
+        id: actionlint
+        if: needs.detect.outputs.has_workflows == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARCHIVE="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          CHECKSUMS="actionlint_${ACTIONLINT_VERSION}_checksums.txt"
+          BASE_URL="https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}"
+          curl -sSL -o "/tmp/${ARCHIVE}" "${BASE_URL}/${ARCHIVE}"
+          curl -sSL -o "/tmp/${CHECKSUMS}" "${BASE_URL}/${CHECKSUMS}"
+          (cd /tmp && grep " ${ARCHIVE}$" "${CHECKSUMS}" | sha256sum -c -)
+          tar -xzf "/tmp/${ARCHIVE}" -C /usr/local/bin actionlint
+          chmod +x /usr/local/bin/actionlint
+
+          if actionlint -color; then
+            echo "status=passed" >> "$GITHUB_OUTPUT"
+          else
+            echo "status=failed" >> "$GITHUB_OUTPUT"
+            if [ "${{ inputs.fail_on_actionlint }}" = "true" ]; then
+              exit 1
+            fi
+          fi
+
+      - name: Run ShellCheck on shell scripts
+        id: shellcheck
+        if: needs.detect.outputs.has_shell == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t FILES < <(find . -path './.git' -prune -o -path './node_modules' -prune -o -path './vendor' -prune -o -type f \( -name '*.sh' -o -name '*.bash' \) -print)
+          if [ "${#FILES[@]}" -eq 0 ]; then
+            echo "status=skipped" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if shellcheck --severity=warning "${FILES[@]}"; then
+            echo "status=passed" >> "$GITHUB_OUTPUT"
+          else
+            echo "status=failed" >> "$GITHUB_OUTPUT"
+            if [ "${{ inputs.fail_on_shellcheck }}" = "true" ]; then
+              exit 1
+            fi
+          fi
+
+      - name: Run Hadolint on Dockerfiles
+        id: hadolint
+        if: needs.detect.outputs.has_docker == 'true'
+        uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387 # v3.5.0
+        continue-on-error: ${{ !inputs.fail_on_hadolint }}
+        with:
+          recursive: true
+          failure-threshold: warning
+
+      - name: Set up Python for YAML/JSON validation
+        if: needs.detect.outputs.has_yaml == 'true' || needs.detect.outputs.has_json == 'true'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Validate YAML and JSON syntax
+        id: config_validate
+        if: needs.detect.outputs.has_yaml == 'true' || needs.detect.outputs.has_json == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          pip install --quiet pyyaml
+          python3 - <<'PY'
+          import json, os, sys, yaml
+
+          skip_dirs = {".git", "node_modules", "vendor", ".venv", "venv", "dist", "build"}
+          errors = []
+          for root, dirs, files in os.walk("."):
+              dirs[:] = [d for d in dirs if d not in skip_dirs]
+              for name in files:
+                  path = os.path.join(root, name)
+                  if name.endswith((".yml", ".yaml")):
+                      try:
+                          with open(path, "r", encoding="utf-8") as f:
+                              list(yaml.safe_load_all(f))
+                      except Exception as exc:
+                          errors.append(f"YAML error in {path}: {exc}")
+                  elif name.endswith(".json"):
+                      try:
+                          with open(path, "r", encoding="utf-8") as f:
+                              json.load(f)
+                      except Exception as exc:
+                          errors.append(f"JSON error in {path}: {exc}")
+
+          if errors:
+              for e in errors:
+                  print(f"::error::{e}")
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+                  out.write("status=failed\n")
+              sys.exit(1)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write("status=passed\n")
+          PY
+
+  security-summary:
+    name: "Security Summary"
+    if: always()
+    needs: [detect, secret-scan, sast-semgrep, trivy-scan, iac-and-config-lint]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Write GitHub Actions job summary
+        shell: bash
+        run: |
+          {
+            echo "## Automated Security Review Summary"
+            echo ""
+            echo "| Check | Status | Details |"
+            echo "| :--- | :--- | :--- |"
+            echo "| Gitleaks Secret Scan | \`${{ needs.secret-scan.result }}\` | Secrets: \`${{ needs.secret-scan.outputs.secret_count || 'n/a' }}\`, Tracked \`.env\`: \`${{ needs.secret-scan.outputs.env_files_count || 'n/a' }}\` |"
+            echo "| Semgrep SAST | \`${{ needs.sast-semgrep.result }}\` | Errors: \`${{ needs.sast-semgrep.outputs.errors || 'n/a' }}\`, Warnings: \`${{ needs.sast-semgrep.outputs.warnings || 'n/a' }}\` |"
+            echo "| Trivy (Vuln/Secret/Misconfig) | \`${{ needs.trivy-scan.result }}\` | Critical: \`${{ needs.trivy-scan.outputs.critical_count || 'n/a' }}\`, High: \`${{ needs.trivy-scan.outputs.high_count || 'n/a' }}\`, Secrets: \`${{ needs.trivy-scan.outputs.secret_count || 'n/a' }}\`, Misconfig: \`${{ needs.trivy-scan.outputs.misconfig_count || 'n/a' }}\` |"
+            echo "| actionlint | \`${{ needs.iac-and-config-lint.outputs.actionlint_status || 'skipped' }}\` | GitHub Actions workflows |"
+            echo "| ShellCheck | \`${{ needs.iac-and-config-lint.outputs.shellcheck_status || 'skipped' }}\` | Shell scripts |"
+            echo "| Hadolint | \`${{ needs.iac-and-config-lint.outputs.hadolint_status || 'skipped' }}\` | Dockerfiles |"
+            echo "| YAML/JSON Validation | \`${{ needs.iac-and-config-lint.outputs.config_status || 'skipped' }}\` | Config syntax |"
+            echo ""
+            echo "_Note: \`skipped\` indicates no matching files were detected. A skipped check is not reported as passed._"
+            if [ "${{ needs.detect.outputs.is_fork_pr }}" = "true" ]; then
+              echo ""
+              echo "> **Fork PR detected:** SARIF upload was skipped to respect read-only fork permissions. Reports remain available as workflow artifacts."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "${{ needs.secret-scan.result }}" = "failure" ] || \
+             [ "${{ needs.sast-semgrep.result }}" = "failure" ] || \
+             [ "${{ needs.trivy-scan.result }}" = "failure" ] || \
+             [ "${{ needs.iac-and-config-lint.result }}" = "failure" ]; then
+            echo "::error::One or more mandatory security jobs failed. Review the job summary and artifacts above."
+            exit 1
+          fi

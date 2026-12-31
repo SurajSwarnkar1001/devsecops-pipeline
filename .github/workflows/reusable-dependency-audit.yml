@@ -1,0 +1,385 @@
+name: "Reusable Dependency Audit Pipeline"
+
+on:
+  workflow_call:
+    inputs:
+      fail_on_critical:
+        description: "Fail the workflow if CRITICAL dependency vulnerabilities are detected."
+        type: boolean
+        required: false
+        default: true
+      max_high_vulnerabilities:
+        description: "Maximum allowed HIGH dependency vulnerabilities before failing."
+        type: number
+        required: false
+        default: 0
+      trivy_severity:
+        description: "Comma-separated severity levels evaluated by Trivy."
+        type: string
+        required: false
+        default: "CRITICAL,HIGH"
+      upload_sarif:
+        description: "Upload SARIF reports to GitHub Code Scanning when permissions allow."
+        type: boolean
+        required: false
+        default: true
+      artifact_retention_days:
+        description: "Days to retain downloadable audit artifacts."
+        type: number
+        required: false
+        default: 14
+
+permissions:
+  contents: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+jobs:
+  detect:
+    name: "Detect Dependency Manifests"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      has_npm: ${{ steps.scan.outputs.has_npm }}
+      has_python: ${{ steps.scan.outputs.has_python }}
+      has_go: ${{ steps.scan.outputs.has_go }}
+      has_rust: ${{ steps.scan.outputs.has_rust }}
+      has_php: ${{ steps.scan.outputs.has_php }}
+      has_dotnet: ${{ steps.scan.outputs.has_dotnet }}
+      has_any: ${{ steps.scan.outputs.has_any }}
+      is_fork_pr: ${{ steps.scan.outputs.is_fork_pr }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Detect package manifests
+        id: scan
+        shell: bash
+        run: |
+          set -euo pipefail
+          has_match() {
+            if [ -n "$(find . -path './.git' -prune -o -path './node_modules' -prune -o -path './vendor' -prune -o "$@" -print -quit 2>/dev/null)" ]; then
+              echo "true"
+            else
+              echo "false"
+            fi
+          }
+
+          HAS_NPM=$(has_match -type f \( -name 'package-lock.json' -o -name 'yarn.lock' -o -name 'pnpm-lock.yaml' \))
+          HAS_PY=$(has_match -type f \( -name 'requirements*.txt' -o -name 'pyproject.toml' -o -name 'Pipfile.lock' -o -name 'poetry.lock' \))
+          HAS_GO=$(has_match -type f -name 'go.mod')
+          HAS_RUST=$(has_match -type f -name 'Cargo.lock')
+          HAS_PHP=$(has_match -type f -name 'composer.lock')
+          HAS_DOTNET=$(has_match -type f \( -name '*.csproj' -o -name '*.sln' \))
+          HAS_JVM=$(has_match -type f \( -name 'pom.xml' -o -name 'build.gradle' -o -name 'build.gradle.kts' \))
+
+          echo "has_npm=${HAS_NPM}" >> "$GITHUB_OUTPUT"
+          echo "has_python=${HAS_PY}" >> "$GITHUB_OUTPUT"
+          echo "has_go=${HAS_GO}" >> "$GITHUB_OUTPUT"
+          echo "has_rust=${HAS_RUST}" >> "$GITHUB_OUTPUT"
+          echo "has_php=${HAS_PHP}" >> "$GITHUB_OUTPUT"
+          echo "has_dotnet=${HAS_DOTNET}" >> "$GITHUB_OUTPUT"
+
+          if [ "$HAS_NPM" = "true" ] || [ "$HAS_PY" = "true" ] || [ "$HAS_GO" = "true" ] || [ "$HAS_RUST" = "true" ] || [ "$HAS_PHP" = "true" ] || [ "$HAS_DOTNET" = "true" ] || [ "$HAS_JVM" = "true" ]; then
+            echo "has_any=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_any=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          if [ "${{ github.event_name }}" = "pull_request" ] && [ "${{ github.event.pull_request.head.repo.full_name }}" != "${{ github.repository }}" ]; then
+            echo "is_fork_pr=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "is_fork_pr=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  trivy-deps:
+    name: "Trivy Dependency Scan"
+    needs: detect
+    if: needs.detect.outputs.has_any == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      security-events: write
+    outputs:
+      critical_count: ${{ steps.eval.outputs.critical_count }}
+      high_count: ${{ steps.eval.outputs.high_count }}
+      status: ${{ steps.eval.outputs.status }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run Trivy dependency scan (JSON)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: "fs"
+          scan-ref: "."
+          scanners: "vuln"
+          severity: ${{ inputs.trivy_severity }}
+          format: "json"
+          output: "reports/trivy-deps.json"
+          exit-code: "0"
+          trivyignores: ".trivyignore"
+
+      - name: Run Trivy dependency scan (SARIF)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: "fs"
+          scan-ref: "."
+          scanners: "vuln"
+          severity: ${{ inputs.trivy_severity }}
+          format: "sarif"
+          output: "reports/trivy-deps.sarif"
+          exit-code: "0"
+          trivyignores: ".trivyignore"
+
+      - name: Evaluate dependency vulnerability thresholds
+        id: eval
+        shell: bash
+        env:
+          FAIL_ON_CRITICAL: ${{ inputs.fail_on_critical }}
+          MAX_HIGH: ${{ inputs.max_high_vulnerabilities }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, sys
+
+          with open("reports/trivy-deps.json", "r", encoding="utf-8") as f:
+              data = json.load(f)
+
+          crit = high = 0
+          for result in data.get("Results") or []:
+              for v in result.get("Vulnerabilities") or []:
+                  sev = v.get("Severity", "").upper()
+                  if sev == "CRITICAL":
+                      crit += 1
+                  elif sev == "HIGH":
+                      high += 1
+
+          fail_crit = os.environ.get("FAIL_ON_CRITICAL", "true").lower() == "true"
+          max_high = int(os.environ.get("MAX_HIGH", "0"))
+          failed = (fail_crit and crit > 0) or (high > max_high)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"critical_count={crit}\n")
+              out.write(f"high_count={high}\n")
+              out.write(f"status={'failed' if failed else 'passed'}\n")
+
+          if failed:
+              print(f"::error::Dependency audit policy violation: critical={crit}, high={high} (max={max_high})", file=sys.stderr)
+              sys.exit(1)
+          PY
+
+      - name: Upload Trivy dependency report artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: trivy-dependency-report
+          path: reports/trivy-deps.*
+          retention-days: ${{ inputs.artifact_retention_days }}
+          if-no-files-found: ignore
+
+      - name: Upload SARIF to Code Scanning
+        if: always() && inputs.upload_sarif && needs.detect.outputs.is_fork_pr != 'true' && hashFiles('reports/trivy-deps.sarif') != ''
+        uses: github/codeql-action/upload-sarif@85fbd84f16fa50e45d9220231f4d97196476e3bf # codeql-bundle-v2.27.7
+        continue-on-error: true
+        with:
+          sarif_file: reports/trivy-deps.sarif
+          category: trivy-dependencies
+
+  npm-audit:
+    name: "Audit (npm)"
+    needs: detect
+    if: needs.detect.outputs.has_npm == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+
+      - name: Run npm audit (high/critical)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f package-lock.json ]; then
+            npm audit --audit-level=high
+          else
+            echo "No root package-lock.json found; relying on Trivy lockfile scan."
+          fi
+
+  python-audit:
+    name: "Audit (pip-audit)"
+    needs: detect
+    if: needs.detect.outputs.has_python == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Run pip-audit
+        shell: bash
+        run: |
+          set -euo pipefail
+          pip install --quiet pip-audit
+          if [ -f requirements.txt ]; then
+            pip-audit -r requirements.txt
+          elif [ -f pyproject.toml ]; then
+            pip-audit .
+          else
+            echo "No root requirements.txt or pyproject.toml found; relying on Trivy scan."
+          fi
+
+  go-audit:
+    name: "Audit (govulncheck)"
+    needs: detect
+    if: needs.detect.outputs.has_go == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "stable"
+
+      - name: Run govulncheck
+        shell: bash
+        run: |
+          set -euo pipefail
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          govulncheck ./...
+
+  rust-audit:
+    name: "Audit (cargo-audit)"
+    needs: detect
+    if: needs.detect.outputs.has_rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run cargo audit
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo install --locked cargo-audit
+          cargo audit
+
+  php-audit:
+    name: "Audit (composer audit)"
+    needs: detect
+    if: needs.detect.outputs.has_php == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up PHP
+        uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # 2.41.0
+        with:
+          php-version: "8.3"
+
+      - name: Run composer audit
+        shell: bash
+        run: |
+          set -euo pipefail
+          composer audit --locked
+
+  dotnet-audit:
+    name: "Audit (dotnet vulnerable)"
+    needs: detect
+    if: needs.detect.outputs.has_dotnet == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Check vulnerable NuGet packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          dotnet restore
+          OUT=$(dotnet list package --vulnerable --include-transitive)
+          echo "$OUT"
+          if echo "$OUT" | grep -qi "has the following vulnerable packages"; then
+            echo "::error::Vulnerable NuGet packages detected."
+            exit 1
+          fi
+
+  audit-summary:
+    name: "Dependency Audit Summary"
+    if: always()
+    needs: [detect, trivy-deps, npm-audit, python-audit, go-audit, rust-audit, php-audit, dotnet-audit]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Write audit job summary
+        shell: bash
+        run: |
+          {
+            echo "## Dependency Vulnerability Audit Summary"
+            echo ""
+            echo "| Scanner | Status | Notes |"
+            echo "| :--- | :--- | :--- |"
+            echo "| Trivy Dependencies | \`${{ needs.trivy-deps.result }}\` | Critical: \`${{ needs.trivy-deps.outputs.critical_count || 'n/a' }}\`, High: \`${{ needs.trivy-deps.outputs.high_count || 'n/a' }}\` |"
+            echo "| npm audit | \`${{ needs.npm-audit.result }}\` | Node.js / JS / TS |"
+            echo "| pip-audit | \`${{ needs.python-audit.result }}\` | Python |"
+            echo "| govulncheck | \`${{ needs.go-audit.result }}\` | Go |"
+            echo "| cargo-audit | \`${{ needs.rust-audit.result }}\` | Rust |"
+            echo "| composer audit | \`${{ needs.php-audit.result }}\` | PHP |"
+            echo "| dotnet vulnerable | \`${{ needs.dotnet-audit.result }}\` | C# / .NET |"
+            echo ""
+            echo "_Note: \`skipped\` indicates no matching package manifest was detected._"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          for RES in \
+            "${{ needs.trivy-deps.result }}" \
+            "${{ needs.npm-audit.result }}" \
+            "${{ needs.python-audit.result }}" \
+            "${{ needs.go-audit.result }}" \
+            "${{ needs.rust-audit.result }}" \
+            "${{ needs.php-audit.result }}" \
+            "${{ needs.dotnet-audit.result }}"; do
+            if [ "$RES" = "failure" ]; then
+              echo "::error::One or more dependency audit jobs failed."
+              exit 1
+            fi
+          done

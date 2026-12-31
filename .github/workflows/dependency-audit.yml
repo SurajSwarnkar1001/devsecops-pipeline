@@ -1,0 +1,41 @@
+name: "Dependency Audit"
+
+on:
+  push:
+    branches: ["main", "master"]
+  pull_request:
+    branches: ["main", "master"]
+  schedule:
+    # Weekly dependency vulnerability audit every Monday at 03:30 UTC
+    - cron: "30 3 * * 1"
+  workflow_dispatch:
+    inputs:
+      max_high_vulnerabilities:
+        description: "Maximum allowed HIGH dependency vulnerabilities"
+        type: number
+        required: false
+        default: 0
+      upload_sarif:
+        description: "Upload SARIF reports to GitHub Code Scanning"
+        type: boolean
+        required: false
+        default: true
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  audit:
+    name: "Dependency Vulnerability Audit"
+    uses: ./.github/workflows/reusable-dependency-audit.yml
+    with:
+      fail_on_critical: true
+      max_high_vulnerabilities: ${{ inputs.max_high_vulnerabilities || 0 }}
+      trivy_severity: "CRITICAL,HIGH"
+      upload_sarif: ${{ github.event_name != 'workflow_dispatch' || inputs.upload_sarif }}
+      artifact_retention_days: 14

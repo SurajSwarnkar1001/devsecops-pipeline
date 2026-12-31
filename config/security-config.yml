@@ -1,0 +1,115 @@
+# ==============================================================================
+# Centralized DevSecOps Security & Quality Policy Configuration
+# ==============================================================================
+# Reference policy for the reusable GitHub Actions workflows.
+# Workflows accept matching `with:` inputs so calling repositories can override
+# individual settings without duplicating scanner logic.
+#
+# All tools configured here are free and open-source (no paid SaaS or API keys).
+# ==============================================================================
+
+version: "1.0"
+
+policy:
+  # Fail workflow when hardcoded secrets are detected (Gitleaks / Trivy)
+  fail_on_secrets: true
+
+  # Fail workflow when CRITICAL severity findings are detected
+  fail_on_critical: true
+
+  # Maximum allowed HIGH severity vulnerabilities before failing the check.
+  # Set to 0 for strict zero-tolerance, or a higher integer for gradual adoption.
+  max_high_vulnerabilities: 0
+
+  # Comma-separated severity levels evaluated by Trivy
+  trivy_severity: "CRITICAL,HIGH"
+
+  # Fail workflow when Semgrep detects security findings at ERROR severity
+  fail_on_semgrep_error: true
+
+  # Semgrep open-source rulesets to run (no Semgrep Cloud token required)
+  semgrep_configs:
+    - "p/security-audit"
+    - "p/owasp-top-ten"
+    - "p/secrets"
+
+  # Fail workflow when IaC / workflow / script linters report errors
+  fail_on_shellcheck: true
+  fail_on_hadolint: true
+  fail_on_actionlint: true
+
+  # Upload SARIF reports to GitHub Code Scanning when permissions allow.
+  # Automatically skipped on fork pull requests and when disabled by caller.
+  upload_sarif: true
+
+  # Retain downloadable scan artifacts (SARIF/JSON reports) in GitHub Actions
+  artifact_retention_days: 14
+
+scanners:
+  gitleaks:
+    enabled: true
+    # Scan full git history (requires fetch-depth: 0)
+    full_history: true
+
+  semgrep:
+    enabled: true
+    exclude_paths:
+      - "node_modules"
+      - "vendor"
+      - "dist"
+      - "build"
+      - ".git"
+
+  trivy:
+    enabled: true
+    # Scanners run by Trivy: vuln, secret, misconfig
+    scanners: "vuln,secret,misconfig"
+    # Ignore unfixed vulnerabilities? Keep false for full visibility.
+    ignore_unfixed: false
+
+  shellcheck:
+    enabled: true
+    severity: "warning"
+
+  hadolint:
+    enabled: true
+    failure_threshold: "warning"
+
+  actionlint:
+    enabled: true
+
+  config_validation:
+    enabled: true
+    validate_yaml: true
+    validate_json: true
+
+quality:
+  # Run project tests when a test runner/manifest is explicitly configured
+  run_tests: true
+
+  # Run project build when a build script/manifest is explicitly configured
+  run_build: true
+
+  # Fail quality checks when required linters/tests/builds fail
+  fail_on_quality_error: true
+
+  # Language-specific defaults
+  languages:
+    javascript_typescript:
+      linter: "eslint"
+    python:
+      linter: "ruff"
+    java:
+      linters:
+        - "checkstyle"
+        - "spotbugs"
+    go:
+      linter: "go vet"
+    rust:
+      linter: "clippy"
+    php:
+      linter: "phpcs"
+    dotnet:
+      linter: "dotnet format --verify-no-changes"
+    cpp:
+      linter: "cppcheck"

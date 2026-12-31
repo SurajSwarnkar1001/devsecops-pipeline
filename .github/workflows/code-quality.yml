@@ -1,0 +1,38 @@
+name: "Code Quality"
+
+on:
+  push:
+    branches: ["main", "master"]
+  pull_request:
+    branches: ["main", "master"]
+  schedule:
+    # Weekly code quality check every Monday at 04:00 UTC
+    - cron: "0 4 * * 1"
+  workflow_dispatch:
+    inputs:
+      run_tests:
+        description: "Run configured test suites"
+        type: boolean
+        required: false
+        default: true
+      run_build:
+        description: "Run configured build steps"
+        type: boolean
+        required: false
+        default: true
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  quality:
+    name: "Automated Code Quality"
+    uses: ./.github/workflows/reusable-quality.yml
+    with:
+      run_tests: ${{ github.event_name != 'workflow_dispatch' || inputs.run_tests }}
+      run_build: ${{ github.event_name != 'workflow_dispatch' || inputs.run_build }}
+      fail_on_quality_error: true
