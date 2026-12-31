@@ -88,14 +88,16 @@ jobs:
             fi
           }
 
-          echo "has_js_ts=$(has_match -type f -name 'package.json')" >> "$GITHUB_OUTPUT"
-          echo "has_python=$(has_match -type f \( -name '*.py' -o -name 'pyproject.toml' -o -name 'requirements*.txt' \))" >> "$GITHUB_OUTPUT"
-          echo "has_java_kotlin=$(has_match -type f \( -name 'pom.xml' -o -name 'build.gradle' -o -name 'build.gradle.kts' \))" >> "$GITHUB_OUTPUT"
-          echo "has_go=$(has_match -type f -name 'go.mod')" >> "$GITHUB_OUTPUT"
-          echo "has_rust=$(has_match -type f -name 'Cargo.toml')" >> "$GITHUB_OUTPUT"
-          echo "has_php=$(has_match -type f \( -name 'composer.json' -o -name '*.php' \))" >> "$GITHUB_OUTPUT"
-          echo "has_dotnet=$(has_match -type f \( -name '*.csproj' -o -name '*.sln' \))" >> "$GITHUB_OUTPUT"
-          echo "has_cpp=$(has_match -type f \( -name '*.c' -o -name '*.cc' -o -name '*.cpp' -o -name '*.cxx' -o -name 'CMakeLists.txt' \))" >> "$GITHUB_OUTPUT"
+          {
+            echo "has_js_ts=$(has_match -type f -name 'package.json')"
+            echo "has_python=$(has_match -type f \( -name '*.py' -o -name 'pyproject.toml' -o -name 'requirements*.txt' \))"
+            echo "has_java_kotlin=$(has_match -type f \( -name 'pom.xml' -o -name 'build.gradle' -o -name 'build.gradle.kts' \))"
+            echo "has_go=$(has_match -type f -name 'go.mod')"
+            echo "has_rust=$(has_match -type f -name 'Cargo.toml')"
+            echo "has_php=$(has_match -type f \( -name 'composer.json' -o -name '*.php' \))"
+            echo "has_dotnet=$(has_match -type f \( -name '*.csproj' -o -name '*.sln' \))"
+            echo "has_cpp=$(has_match -type f \( -name '*.c' -o -name '*.cc' -o -name '*.cpp' -o -name '*.cxx' -o -name 'CMakeLists.txt' \))"
+          } >> "$GITHUB_OUTPUT"
 
   quality-js-ts:
     name: "Quality (JS/TS/React/Node)"

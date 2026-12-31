@@ -80,12 +80,14 @@ jobs:
           HAS_DOTNET=$(has_match -type f \( -name '*.csproj' -o -name '*.sln' \))
           HAS_JVM=$(has_match -type f \( -name 'pom.xml' -o -name 'build.gradle' -o -name 'build.gradle.kts' \))
 
-          echo "has_npm=${HAS_NPM}" >> "$GITHUB_OUTPUT"
-          echo "has_python=${HAS_PY}" >> "$GITHUB_OUTPUT"
-          echo "has_go=${HAS_GO}" >> "$GITHUB_OUTPUT"
-          echo "has_rust=${HAS_RUST}" >> "$GITHUB_OUTPUT"
-          echo "has_php=${HAS_PHP}" >> "$GITHUB_OUTPUT"
-          echo "has_dotnet=${HAS_DOTNET}" >> "$GITHUB_OUTPUT"
+          {
+            echo "has_npm=${HAS_NPM}"
+            echo "has_python=${HAS_PY}"
+            echo "has_go=${HAS_GO}"
+            echo "has_rust=${HAS_RUST}"
+            echo "has_php=${HAS_PHP}"
+            echo "has_dotnet=${HAS_DOTNET}"
+          } >> "$GITHUB_OUTPUT"
 
           if [ "$HAS_NPM" = "true" ] || [ "$HAS_PY" = "true" ] || [ "$HAS_GO" = "true" ] || [ "$HAS_RUST" = "true" ] || [ "$HAS_PHP" = "true" ] || [ "$HAS_DOTNET" = "true" ] || [ "$HAS_JVM" = "true" ]; then
             echo "has_any=true" >> "$GITHUB_OUTPUT"
